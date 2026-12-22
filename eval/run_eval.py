@@ -71,14 +71,14 @@ def pending_cells(tasks, samples, configs, done):
 
 async def run_cells(tasks, samples, configs, run_fn, limits_cls,
                     cells_path=CELLS, log_path=None, limit=None):
-    """run_fn(question, limits, log_path) -> AgentResult-like with run_id lookup.
+    """run_fn(question, limits, log_path, task_id) -> AgentResult-like with run_id lookup.
     Each cell is appended to cells_path the moment it finishes."""
     todo = pending_cells(tasks, samples, configs, done_cells(cells_path))
     if limit is not None:
         todo = todo[:limit]
     for task_id, question, sample, config in todo:
         limits = make_limits(limits_cls, CONFIGS[config])
-        r = await run_fn(question, limits, log_path)
+        r = await run_fn(question, limits, log_path, task_id)
         row = {"task_id": task_id, "sample": sample, "config": config,
                "run_id": getattr(r, "run_id", None),
                "stop_reason": r.stop_reason, "steps": r.steps,
@@ -159,15 +159,37 @@ def analyze(cells, judgments, ks=(1, 3, 5), iters=10000, seed=0):
 
 # ---------- command line ----------
 
-async def _real_run(question, limits, log_path):
-    """Run one real agent. AgentResult has no run_id, so read it back from the
-    last line AL-6 appended to the log (runs are sequential, so it is ours)."""
+def find_run_id(records, task_id, question):
+    """Newest record for this task. Match on task_id; fall back to the last line
+    (checked by question text) if no record carries a task_id."""
+    for rec in reversed(records):
+        if rec.get("task_id") == task_id:
+            return rec["run_id"]
+    if records and records[-1]["question"] == question:
+        return records[-1]["run_id"]
+    raise RuntimeError(f"no log record found for task {task_id}")
+
+
+def join_runs_to_tasks(runs, tasks):
+    """run_id -> task_id. Uses the run's task_id; old records without one are
+    matched on exact question text."""
+    by_question = {t["question"]: t["task_id"] for t in tasks}
+    out = {}
+    for r in runs:
+        tid = r.get("task_id") or by_question.get(r["question"])
+        if tid:
+            out[r["run_id"]] = tid
+    return out
+
+
+async def _real_run(question, limits, log_path, task_id=None):
+    """Run one real agent, tagged with task_id. AgentResult has no run_id, so
+    read it back from the log (runs are sequential, so the newest match is ours)."""
     from types import SimpleNamespace
     from agent import run_agent, DEFAULT_LOG
-    r = await run_agent(question, limits, verbose=False)
-    last = load_jsonl(DEFAULT_LOG)[-1]
-    assert last["question"] == question, "last log line is not this run"
-    return SimpleNamespace(run_id=last["run_id"], stop_reason=r.stop_reason,
+    r = await run_agent(question, limits, verbose=False, task_id=task_id)
+    run_id = find_run_id(load_jsonl(DEFAULT_LOG), task_id, question)
+    return SimpleNamespace(run_id=run_id, stop_reason=r.stop_reason,
                            steps=r.steps, total_tokens=r.total_tokens,
                            seconds=r.seconds)
 

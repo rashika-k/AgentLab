@@ -60,7 +60,9 @@ class FakeLimits:
 
 tasks = [{"task_id": f"t{i}", "question": f"q{i}", "split": "dev"} for i in range(2)]
 calls = []
-async def fake_run(question, limits, log_path):
+seen_ids = []
+async def fake_run(question, limits, log_path, task_id):
+    seen_ids.append(task_id)
     calls.append((question, limits.compaction))
     return SimpleNamespace(run_id=f"run{len(calls)}", stop_reason="final",
                            steps=1, total_tokens=10, seconds=0.1)
@@ -77,6 +79,20 @@ n = len(calls)
 asyncio.run(R.run_cells(tasks, 5, cfgs, fake_run, FakeLimits, cells_path))
 check("run: third call does nothing", len(calls) == n)
 check("run: compaction flag reaches Limits", {c for _, c in calls} == {True, False})
+
+check("run: task_id is passed to the agent", set(seen_ids) == {"t0", "t1"})
+
+# --- joining runs to tasks (made-up records) ---
+recs = [{"run_id": "a", "question": "q0", "task_id": "t0"},
+        {"run_id": "b", "question": "q1", "task_id": "t1"},
+        {"run_id": "c", "question": "q1"},          # old record, no task_id
+        {"run_id": "d", "question": "other"}]
+check("join: task_id first, question text for old records",
+      R.join_runs_to_tasks(recs, tasks) == {"a": "t0", "b": "t1", "c": "t1"})
+check("find_run_id: newest record with that task_id",
+      R.find_run_id(recs[:2] + [{"run_id": "e", "question": "q1", "task_id": "t1"}], "t1", "q1") == "e")
+check("find_run_id: falls back to last line when no task_id",
+      R.find_run_id([{"run_id": "x", "question": "q9"}], "t9", "q9") == "x")
 
 # --- dev only ---
 tp = Path(tempfile.mkdtemp()) / "tasks.jsonl"
