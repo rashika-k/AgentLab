@@ -61,6 +61,20 @@ def test_judge_all_writes_format():
     assert set(lines[0]) == {"run_id", "task_id", "verdict", "reason", "judge_model"}
 
 
+def test_join_on_task_id_and_question_fallback():
+    d = Path(tempfile.mkdtemp())
+    tasks = [TASK, {"task_id": "u", "question": "Other?", "gold_answer": "1"}]
+    (d / "tasks.jsonl").write_text("\n".join(json.dumps(t) for t in tasks) + "\n")
+    (d / "runs.jsonl").write_text("\n".join(json.dumps(x) for x in [
+        run(run_id="a", task_id="u", question="reworded text"),  # id wins
+        run(run_id="b"),                                          # no id: question
+        run(run_id="c", task_id=None)]) + "\n")                  # None: question
+    j = FakeJudge(['{"reason":"r","verdict":"pass"}'] * 3)
+    out, skipped = judge.judge_all(d / "runs.jsonl", d / "tasks.jsonl", d / "j.jsonl", j)
+    assert [(o["run_id"], o["task_id"]) for o in out] == [("a", "u"), ("b", "t"), ("c", "t")]
+    assert skipped == 0
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"):

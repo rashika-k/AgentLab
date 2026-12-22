@@ -75,10 +75,15 @@ def read_jsonl(path):
 
 
 def judge_all(runs_path, tasks_path, out_path, llm, model=JUDGE_MODEL):
-    tasks = {t["question"]: t for t in read_jsonl(tasks_path)}
+    task_list = read_jsonl(tasks_path)
+    by_id = {t["task_id"]: t for t in task_list}
+    by_question = {t["question"]: t for t in task_list}
     out, skipped = [], 0
     for run in read_jsonl(runs_path):
-        task = tasks.get(run["question"])
+        # Prefer task_id; older records have none, so fall back to question text.
+        task = by_id.get(run.get("task_id")) if run.get("task_id") else None
+        if task is None:
+            task = by_question.get(run["question"])
         if task is None:
             skipped += 1   # run question has no task (exact text match)
             continue
