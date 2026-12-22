@@ -81,7 +81,7 @@ def to_openai_tools(mcp_tools):
 
 async def run_agent(question: str, limits: Limits | None = None,
                     verbose: bool = True, llm=None,
-                    log_path=DEFAULT_LOG) -> AgentResult:
+                    log_path=DEFAULT_LOG, task_id: str | None = None) -> AgentResult:
     limits = limits or Limits()
     llm = llm or client
     start = time.time()
@@ -98,6 +98,7 @@ async def run_agent(question: str, limits: Limits | None = None,
         if log_path:
             write_run_log(log_path, {
                 "run_id": run_id,
+                "task_id": task_id,   # None for ad-hoc questions
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "question": question,
                 "model": MODEL,
