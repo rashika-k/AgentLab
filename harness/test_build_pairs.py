@@ -59,6 +59,24 @@ def test_unparsed_never_used():
     assert build_pairs(runs[:2], j[:2], TASKS)[0] == []
 
 
+def test_join_on_task_id_and_question_fallback():
+    # new-style: task_id set, question text deliberately does not match
+    a = run("a", "reworded text", "right"); a["task_id"] = "t01"
+    c = run("c", "other wording", "wrong"); c["task_id"] = "t01"
+    # old-style: no task_id, exact question text
+    b = run("b", "MADE-UP Q2", "right2")
+    d = run("d", "MADE-UP Q2", "wrong2")
+    j = [{"run_id": r, "verdict": v} for r, v in
+         [("a", "pass"), ("c", "fail"), ("b", "pass"), ("d", "fail")]]
+    pairs, _ = build_pairs([a, c, b, d], j, TASKS)
+    assert sorted(p["task_id"] for p in pairs) == ["t01", "t02"]
+    # a task_id pointing at a heldout task is still excluded
+    h = run("h", "x", "r"); h["task_id"] = "t03"
+    k = run("k", "y", "w"); k["task_id"] = "t03"
+    assert build_pairs([h, k], [{"run_id": "h", "verdict": "pass"},
+                                {"run_id": "k", "verdict": "fail"}], TASKS)[0] == []
+
+
 def test_identical_answers_skipped():
     runs = [run("a", "MADE-UP Q1", "same"), run("c", "MADE-UP Q1", "same")]
     j = [{"run_id": "a", "verdict": "pass"}, {"run_id": "c", "verdict": "fail"}]

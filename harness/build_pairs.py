@@ -54,7 +54,8 @@ def build_pairs(runs, judgments, tasks, max_per_task=None, seed=0):
 
     passes, fails = {}, {}
     for run in runs:
-        tid = q_to_task.get(run["question"])  # exact question match
+        # Prefer the logged task_id; older records fall back to exact question text.
+        tid = run.get("task_id") or q_to_task.get(run["question"])
         if tid not in dev:
             stats["skipped_not_dev"] += 1
             continue
