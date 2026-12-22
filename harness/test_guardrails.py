@@ -50,7 +50,7 @@ CASES = [
 ]
 
 
-REQUIRED = {"run_id", "timestamp", "question", "model", "stop_reason",
+REQUIRED = {"run_id", "task_id", "timestamp", "question", "model", "stop_reason",
             "hit_guardrail", "answer", "steps", "total_tokens", "seconds",
             "tool_calls", "messages"}
 
