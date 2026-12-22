@@ -1,0 +1,2 @@
+{"task_id":"madeup01","split":"dev","question":"Which country has the most customers, and how many more is that than the second-ranked country?","gold_answer":"USA has the most customers (13), which is 5 more than Canada (8).","gold_sql":null,"min_tool_calls":1,"verified":false}
+{"task_id":"madeup02","split":"dev","question":"MADE-UP: What is 6 times 7?","gold_answer":"42","gold_sql":null,"min_tool_calls":1,"verified":false}
