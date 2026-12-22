@@ -64,5 +64,20 @@ out = []
 ls.report(items, judgments, labels, out=out.append)
 check("report prints kappa and interval", any("Cohen's kappa" in s for s in out) and any("Bootstrap 95%" in s for s in out))
 
+# Join paths: run with task_id (question text differs, so only the id can match),
+# and an old run with no task_id (matches by exact question).
+(tmp / "runs2.jsonl").write_text("\n".join(json.dumps(r) for r in [
+    {"run_id": "r01", "task_id": "t01", "question": "reworded question", "answer": "a"},
+    {"run_id": "r02", "question": "made-up question 2", "answer": "b"},
+]) + "\n")
+orig = ls.choose_run_ids
+ls.choose_run_ids = lambda j, n=20, seed=11: ["r01", "r02"]
+try:
+    two, _ = ls.load_items(tmp / "runs2.jsonl", tmp / "tasks.jsonl", tmp / "judg.jsonl")
+finally:
+    ls.choose_run_ids = orig
+check("join by task_id when present", two[0]["task_id"] == "t01" and two[0]["gold_answer"] == "gold 1")
+check("fallback to question for old records", two[1]["task_id"] == "t02")
+
 print(f"\n{sum(results)}/{len(results)} passed (all data above is made up)")
 raise SystemExit(0 if all(results) else 1)

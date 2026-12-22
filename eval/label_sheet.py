@@ -50,15 +50,18 @@ def load_items(runs_path=RUNS, tasks_path=TASKS, judgments_path=JUDGMENTS):
     """Returns (ordered list of items to label, judgments). Each item holds no judge info."""
     judgments = read_jsonl(judgments_path)
     runs = {r["run_id"]: r for r in read_jsonl(runs_path)}
-    gold = {t["question"]: t for t in read_jsonl(tasks_path)}
+    task_list = read_jsonl(tasks_path)
+    by_id = {t["task_id"]: t for t in task_list}
+    by_question = {t["question"]: t for t in task_list}
     items = []
     for run_id in choose_run_ids(judgments):
         run = runs.get(run_id)
         if run is None:
             raise SystemExit(f"run_id {run_id} is in judgments but not in {runs_path}")
-        task = gold.get(run["question"])
+        # Newer runs log a task_id. Older records have none, so match the exact question.
+        task = by_id.get(run.get("task_id")) or by_question.get(run["question"])
         if task is None:
-            raise SystemExit(f"No task matches the question of run {run_id}")
+            raise SystemExit(f"No task matches run {run_id} (task_id or question)")
         items.append({"run_id": run_id, "task_id": task["task_id"],
                       "question": run["question"], "gold_answer": task["gold_answer"],
                       "answer": run["answer"]})
