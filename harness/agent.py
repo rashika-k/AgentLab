@@ -11,6 +11,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from openai import OpenAI
 
+from masking import mask_observations
+
 BASE = Path(__file__).resolve().parent.parent
 SERVER = str(BASE / "tools" / "server.py")
 
@@ -36,6 +38,8 @@ class Limits:
     run_timeout: float = 180          # seconds for the whole run
     max_tool_chars: int = 2000        # tool output is cut to this length
     max_repeats: int = 3              # identical tool calls allowed before stopping
+    mask_observations: bool = False   # AL-7: stub out old tool results
+    mask_keep_last: int = 2           # tool results from the last N steps stay in full
 
 
 @dataclass
@@ -126,14 +130,16 @@ async def run_agent(question: str, limits: Limits | None = None,
                     # Pre-flight checks, before spending anything on a model call.
                     if time.time() - start > limits.run_timeout:
                         return finish(FALLBACK, "run_timeout", step - 1)
-                    if estimate_tokens(messages) > limits.max_context_tokens:
+                    view = (mask_observations(messages, limits.mask_keep_last)
+                            if limits.mask_observations else messages)
+                    if estimate_tokens(view) > limits.max_context_tokens:
                         return finish(FALLBACK, "context_budget", step - 1)
                     if total_tokens > limits.max_total_tokens:
                         return finish(FALLBACK, "token_budget", step - 1)
 
                     try:
                         resp = llm.chat.completions.create(
-                            model=MODEL, messages=messages, tools=tools,
+                            model=MODEL, messages=view, tools=tools,
                             timeout=limits.model_timeout,
                         )
                     except Exception as e:
