@@ -11,6 +11,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from openai import OpenAI
 
+from compaction import NOTES_HINT, Compactor, NotesFile
+
 BASE = Path(__file__).resolve().parent.parent
 SERVER = str(BASE / "tools" / "server.py")
 
@@ -24,6 +26,7 @@ SYSTEM = (
 )
 FALLBACK = "I could not finish this task within safe limits."
 DEFAULT_LOG = BASE / "runs" / "runs.jsonl"   # one JSON record per line, one line per run
+DEFAULT_NOTES = BASE / "runs" / "notes"      # AL-8: one notes file per run
 
 
 @dataclass
@@ -36,6 +39,10 @@ class Limits:
     run_timeout: float = 180          # seconds for the whole run
     max_tool_chars: int = 2000        # tool output is cut to this length
     max_repeats: int = 3              # identical tool calls allowed before stopping
+    compaction: bool = False          # AL-8: summarize old turns past a threshold
+    compact_at_tokens: int = 2000     # estimated prompt size that triggers it
+    compact_keep_last: int = 2        # newest assistant steps kept word for word
+    notes_file: bool = False          # AL-8: write_note / read_notes tools
 
 
 @dataclass
@@ -77,7 +84,7 @@ def to_openai_tools(mcp_tools):
 
 async def run_agent(question: str, limits: Limits | None = None,
                     verbose: bool = True, llm=None,
-                    log_path=DEFAULT_LOG) -> AgentResult:
+                    log_path=DEFAULT_LOG, notes_dir=DEFAULT_NOTES) -> AgentResult:
     limits = limits or Limits()
     llm = llm or client
     start = time.time()
@@ -115,9 +122,15 @@ async def run_agent(question: str, limits: Limits | None = None,
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 tools = to_openai_tools((await session.list_tools()).tools)
+                compactor = (Compactor(llm, MODEL, limits.compact_at_tokens,
+                                       limits.compact_keep_last)
+                             if limits.compaction else None)               # AL-8
+                notes = NotesFile(Path(notes_dir) / f"{run_id}.md") if limits.notes_file else None
+                if notes:
+                    tools = tools + notes.tool_specs()
 
                 messages.extend([
-                    {"role": "system", "content": SYSTEM},
+                    {"role": "system", "content": SYSTEM + (NOTES_HINT if notes else "")},
                     {"role": "user", "content": question},
                 ])
                 seen = {}   # counts identical tool calls
@@ -126,14 +139,15 @@ async def run_agent(question: str, limits: Limits | None = None,
                     # Pre-flight checks, before spending anything on a model call.
                     if time.time() - start > limits.run_timeout:
                         return finish(FALLBACK, "run_timeout", step - 1)
-                    if estimate_tokens(messages) > limits.max_context_tokens:
+                    view = compactor.view(messages) if compactor else messages   # AL-8
+                    if estimate_tokens(view) > limits.max_context_tokens:
                         return finish(FALLBACK, "context_budget", step - 1)
                     if total_tokens > limits.max_total_tokens:
                         return finish(FALLBACK, "token_budget", step - 1)
 
                     try:
                         resp = llm.chat.completions.create(
-                            model=MODEL, messages=messages, tools=tools,
+                            model=MODEL, messages=view, tools=tools,
                             timeout=limits.model_timeout,
                         )
                     except Exception as e:
@@ -143,6 +157,9 @@ async def run_agent(question: str, limits: Limits | None = None,
 
                     if resp.usage:
                         total_tokens += resp.usage.total_tokens
+                    if compactor:   # AL-8: summarizer calls cost tokens too
+                        total_tokens += compactor.tokens_used
+                        compactor.tokens_used = 0
                     msg = resp.choices[0].message
 
                     assistant = {"role": "assistant", "content": msg.content or ""}
@@ -174,11 +191,14 @@ async def run_agent(question: str, limits: Limits | None = None,
                         errored = False
                         try:
                             args = json.loads(tc.function.arguments or "{}")
-                            result = await asyncio.wait_for(
-                                session.call_tool(tc.function.name, args),
-                                timeout=limits.tool_timeout,
-                            )
-                            text = result.content[0].text if result.content else ""
+                            if notes and notes.handles(tc.function.name):   # AL-8
+                                text = notes.call(tc.function.name, args)
+                            else:
+                                result = await asyncio.wait_for(
+                                    session.call_tool(tc.function.name, args),
+                                    timeout=limits.tool_timeout,
+                                )
+                                text = result.content[0].text if result.content else ""
                         except asyncio.TimeoutError:
                             text, errored = "Error: the tool timed out.", True
                         except Exception as e:
