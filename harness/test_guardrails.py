@@ -1,5 +1,7 @@
 import asyncio
 import json
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 from agent import Limits, run_agent
@@ -48,12 +50,30 @@ CASES = [
 ]
 
 
+REQUIRED = {"run_id", "timestamp", "question", "model", "stop_reason",
+            "hit_guardrail", "answer", "steps", "total_tokens", "seconds",
+            "tool_calls", "messages"}
+
+
 async def main():
+    log = Path(tempfile.mkdtemp()) / "runs.jsonl"
     for expected, llm, limits in CASES:
-        r = await run_agent(Q, limits, verbose=False, llm=llm)
+        r = await run_agent(Q, limits, verbose=False, llm=llm, log_path=log)
         status = "PASS" if r.stop_reason == expected else "FAIL"
         print(f"{status}  expected={expected:15} got={r.stop_reason:15} "
               f"steps={r.steps} answer={r.answer[:40]!r}")
+
+    # AL-6: one parseable record per run, in order, with the right stop_reason.
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    ok = (len(records) == len(CASES)
+          and all(REQUIRED <= set(rec) for rec in records)
+          and [rec["stop_reason"] for rec in records] == [c[0] for c in CASES]
+          and records[0]["hit_guardrail"] is False
+          and all(rec["hit_guardrail"] for rec in records[1:]))
+    print(f"{'PASS' if ok else 'FAIL'}  log: {len(records)} lines for {len(CASES)} runs")
+    tc = records[1]["tool_calls"]
+    ok = len(tc) == 3 and tc[0]["name"] == "calculator" and "latency_s" in tc[0]
+    print(f"{'PASS' if ok else 'FAIL'}  log: tool_calls recorded ({len(tc)} for max_steps run)")
 
 
 asyncio.run(main())

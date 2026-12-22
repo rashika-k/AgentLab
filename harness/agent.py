@@ -2,7 +2,9 @@ import asyncio
 import json
 import sys
 import time
+import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
@@ -21,6 +23,7 @@ SYSTEM = (
     "When you have the answer, reply with a short final answer and no tool call."
 )
 FALLBACK = "I could not finish this task within safe limits."
+DEFAULT_LOG = BASE / "runs" / "runs.jsonl"   # one JSON record per line, one line per run
 
 
 @dataclass
@@ -50,6 +53,14 @@ def estimate_tokens(messages) -> int:
     return len(json.dumps(messages)) // 4
 
 
+def write_run_log(path, record: dict):
+    """Append one run as one line. Append-only, so earlier runs are never touched."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
 def to_openai_tools(mcp_tools):
     return [
         {
@@ -65,100 +76,135 @@ def to_openai_tools(mcp_tools):
 
 
 async def run_agent(question: str, limits: Limits | None = None,
-                    verbose: bool = True, llm=None) -> AgentResult:
+                    verbose: bool = True, llm=None,
+                    log_path=DEFAULT_LOG) -> AgentResult:
     limits = limits or Limits()
     llm = llm or client
     start = time.time()
     total_tokens = 0
+    run_id = uuid.uuid4().hex[:12]
+    tool_calls = []      # one entry per tool call, for the log
+    messages = []        # full conversation, kept for the log (needed for DPO later)
 
     def finish(answer: str, reason: str, steps: int) -> AgentResult:
         if verbose and reason != "final":
             print(f"[guardrail] stopped: {reason}")
-        return AgentResult(answer, reason, steps, total_tokens,
-                           round(time.time() - start, 2))
+        result = AgentResult(answer, reason, steps, total_tokens,
+                             round(time.time() - start, 2))
+        if log_path:
+            write_run_log(log_path, {
+                "run_id": run_id,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "question": question,
+                "model": MODEL,
+                "limits": limits.__dict__,
+                "stop_reason": reason,
+                "hit_guardrail": reason != "final",
+                "answer": answer,
+                "steps": steps,
+                "total_tokens": total_tokens,
+                "seconds": result.seconds,
+                "tool_calls": tool_calls,
+                "messages": messages,
+            })
+        return result
 
-    params = StdioServerParameters(command=sys.executable, args=[SERVER])
-    async with stdio_client(params) as (read, write):
-        async with ClientSession(read, write) as session:
-            await session.initialize()
-            tools = to_openai_tools((await session.list_tools()).tools)
+    try:
+        params = StdioServerParameters(command=sys.executable, args=[SERVER])
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                tools = to_openai_tools((await session.list_tools()).tools)
 
-            messages = [
-                {"role": "system", "content": SYSTEM},
-                {"role": "user", "content": question},
-            ]
-            seen = {}   # counts identical tool calls
+                messages.extend([
+                    {"role": "system", "content": SYSTEM},
+                    {"role": "user", "content": question},
+                ])
+                seen = {}   # counts identical tool calls
 
-            for step in range(1, limits.max_steps + 1):
-                # Pre-flight checks, before spending anything on a model call.
-                if time.time() - start > limits.run_timeout:
-                    return finish(FALLBACK, "run_timeout", step - 1)
-                if estimate_tokens(messages) > limits.max_context_tokens:
-                    return finish(FALLBACK, "context_budget", step - 1)
-                if total_tokens > limits.max_total_tokens:
-                    return finish(FALLBACK, "token_budget", step - 1)
+                for step in range(1, limits.max_steps + 1):
+                    # Pre-flight checks, before spending anything on a model call.
+                    if time.time() - start > limits.run_timeout:
+                        return finish(FALLBACK, "run_timeout", step - 1)
+                    if estimate_tokens(messages) > limits.max_context_tokens:
+                        return finish(FALLBACK, "context_budget", step - 1)
+                    if total_tokens > limits.max_total_tokens:
+                        return finish(FALLBACK, "token_budget", step - 1)
 
-                try:
-                    resp = llm.chat.completions.create(
-                        model=MODEL, messages=messages, tools=tools,
-                        timeout=limits.model_timeout,
-                    )
-                except Exception as e:
-                    if verbose:
-                        print(f"[model error] {type(e).__name__}: {e}")
-                    return finish(FALLBACK, "model_error", step - 1)
-
-                if resp.usage:
-                    total_tokens += resp.usage.total_tokens
-                msg = resp.choices[0].message
-
-                assistant = {"role": "assistant", "content": msg.content or ""}
-                if msg.tool_calls:
-                    assistant["tool_calls"] = [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.function.name,
-                                "arguments": tc.function.arguments,
-                            },
-                        }
-                        for tc in msg.tool_calls
-                    ]
-                messages.append(assistant)
-
-                if not msg.tool_calls:
-                    return finish(msg.content or "", "final", step)
-
-                for tc in msg.tool_calls:
-                    key = (tc.function.name, tc.function.arguments)
-                    seen[key] = seen.get(key, 0) + 1
-                    if seen[key] >= limits.max_repeats:
-                        return finish(FALLBACK, "repeat_loop", step)
-
-                    args = {}
                     try:
-                        args = json.loads(tc.function.arguments or "{}")
-                        result = await asyncio.wait_for(
-                            session.call_tool(tc.function.name, args),
-                            timeout=limits.tool_timeout,
+                        resp = llm.chat.completions.create(
+                            model=MODEL, messages=messages, tools=tools,
+                            timeout=limits.model_timeout,
                         )
-                        text = result.content[0].text if result.content else ""
-                    except asyncio.TimeoutError:
-                        text = "Error: the tool timed out."
                     except Exception as e:
-                        text = f"Error: {e}"
+                        if verbose:
+                            print(f"[model error] {type(e).__name__}: {e}")
+                        return finish(FALLBACK, "model_error", step - 1)
 
-                    if len(text) > limits.max_tool_chars:
-                        text = text[: limits.max_tool_chars] + "\n[output truncated]"
+                    if resp.usage:
+                        total_tokens += resp.usage.total_tokens
+                    msg = resp.choices[0].message
 
-                    if verbose:
-                        print(f"[step {step}] {tc.function.name}({args}) -> {text[:200]}")
-                    messages.append(
-                        {"role": "tool", "tool_call_id": tc.id, "content": text}
-                    )
+                    assistant = {"role": "assistant", "content": msg.content or ""}
+                    if msg.tool_calls:
+                        assistant["tool_calls"] = [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.function.name,
+                                    "arguments": tc.function.arguments,
+                                },
+                            }
+                            for tc in msg.tool_calls
+                        ]
+                    messages.append(assistant)
 
-            return finish(FALLBACK, "max_steps", limits.max_steps)
+                    if not msg.tool_calls:
+                        return finish(msg.content or "", "final", step)
+
+                    for tc in msg.tool_calls:
+                        key = (tc.function.name, tc.function.arguments)
+                        seen[key] = seen.get(key, 0) + 1
+                        if seen[key] >= limits.max_repeats:
+                            return finish(FALLBACK, "repeat_loop", step)
+
+                        args = {}
+                        t0 = time.time()
+                        errored = False
+                        try:
+                            args = json.loads(tc.function.arguments or "{}")
+                            result = await asyncio.wait_for(
+                                session.call_tool(tc.function.name, args),
+                                timeout=limits.tool_timeout,
+                            )
+                            text = result.content[0].text if result.content else ""
+                        except asyncio.TimeoutError:
+                            text, errored = "Error: the tool timed out.", True
+                        except Exception as e:
+                            text, errored = f"Error: {e}", True
+                        if text.startswith("Error:"):
+                            errored = True
+                        tool_calls.append({
+                            "step": step, "name": tc.function.name, "args": args,
+                            "result": text[:500], "error": errored,
+                            "latency_s": round(time.time() - t0, 3),
+                        })
+
+                        if len(text) > limits.max_tool_chars:
+                            text = text[: limits.max_tool_chars] + "\n[output truncated]"
+
+                        if verbose:
+                            print(f"[step {step}] {tc.function.name}({args}) -> {text[:200]}")
+                        messages.append(
+                            {"role": "tool", "tool_call_id": tc.id, "content": text}
+                        )
+
+                return finish(FALLBACK, "max_steps", limits.max_steps)
+    except Exception as e:
+        # An unexpected crash still leaves a log line, then the error is re-raised.
+        finish(f"crashed: {type(e).__name__}: {e}", "crashed", len(tool_calls))
+        raise
 
 
 if __name__ == "__main__":
